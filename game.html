@@ -1,0 +1,898 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gyémántvadász - egyszerű böngészős játék</title>
+<style>
+  html,body { height:100%; margin:0; background:#000; font-family:Segoe UI,Arial; }
+  canvas { display:block; margin:0 auto; background: linear-gradient(#001100, #002200); box-shadow: 0 0 30px #0f0; }
+  #ui { position:fixed; left:12px; top:12px; color:#0f0; font-weight:bold; text-shadow:0 0 6px #0f0; }
+  #hint { position:fixed; right:12px; top:12px; color:#0a0; opacity:0.8; font-size:13px; }
+  #boost-bar { position:fixed; bottom:12px; left:12px; width:200px; height:20px; border:2px solid #0f0; background:#000; }
+  #boost-fill { height:100%; width:100%; background:#0f0; transition:width 0.1s; }
+
+  /* Menu / Scoreboard */
+  #menu { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,0.7); z-index:50; }
+  #menu .card { width:520px; background:#071607; border:2px solid #0f0; padding:18px; box-shadow:0 0 40px #0f0; color:#cfe; }
+  #menu h2 { margin:0 0 8px 0; color:#9f9; }
+  #menu .controls { display:flex; gap:8px; margin-bottom:12px; }
+  #menu input[type="text"] { flex:1; padding:8px; background:#001a00; color:#cfe; border:1px solid #033; }
+  #menu button { padding:8px 12px; background:#0a0; color:#010; border:0; font-weight:bold; cursor:pointer; }
+  #scoreboard { width:100%; border-collapse:collapse; margin-top:8px; }
+  #scoreboard th, #scoreboard td { padding:6px 8px; border-bottom:1px solid rgba(0,255,0,0.06); text-align:left; font-size:14px; }
+  #scoreboard th { color:#9f9; }
+  #scoreboard td.name { width:50%; }
+  #scoreboard .muted { color:#6a6; font-size:12px; }
+  /* Error overlay for catching runtime errors before pushing */
+  #errorLog { position:fixed; left:12px; bottom:48px; right:12px; max-height:220px; overflow:auto; background:rgba(40,0,0,0.9); color:#f88; border:2px solid #800; padding:8px; font-family:Segoe UI,Arial; font-size:13px; display:none; z-index:60; }
+  #errorLog h4 { margin:0 0 6px 0; color:#fbb; }
+  #errorLog button { float:right; background:#550; color:#ffe; border:0; padding:4px 8px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="ui">Pont: <span id="score">0</span> | Szint: <span id="level">1</span> | ❤️ <span id="health">3</span></div>
+<div id="hint">Nyilakkal mozogj • Gyűjts 10 gyémántot • Kerüld az ellenségeket • SPACE: Sebesség • Piros: Vadász | Narancssárga: Járőr | Lila: Véletlen | Kék: Őr</div>
+<div id="boost-bar"><div id="boost-fill" style="width:0%"></div></div>
+
+<!-- Main Menu / Scoreboard overlay -->
+<div id="menu">
+  <div class="card">
+    <h2>Gyémántvadász</h2>
+    <div class="controls">
+      <input id="playerName" type="text" placeholder="Add meg a neved..." />
+      <button id="startBtn">Játék indítása</button>
+      <button id="showScoresBtn">Eredmények</button>
+    </div>
+    <div class="muted">Játék célja: gyűjts 10 gyémántot, kerüld az ellenségeket.</div>
+    <table id="scoreboard">
+      <thead><tr><th>Játékos</th><th>Pont</th><th>Szint</th><th>Dátum</th></tr></thead>
+      <tbody id="scoreboardBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<canvas id="c" width="800" height="500"></canvas>
+<!-- Runtime error overlay -->
+<div id="errorLog"><h4>Hibák (runtime) <button id="clearErrors">Törlés</button></h4><div id="errorBody"></div></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const errorLog = document.getElementById('errorLog');
+  const errorBody = document.getElementById('errorBody');
+  const clearErrorsBtn = document.getElementById('clearErrors');
+  function showError(message) {
+    errorBody.innerHTML += `<div style="margin-bottom:6px">${message}</div>`;
+    errorLog.style.display = 'block';
+  }
+  clearErrorsBtn.addEventListener('click', () => { errorBody.innerHTML = ''; errorLog.style.display = 'none'; });
+
+  // capture runtime errors and unhandled promise rejections
+  window.addEventListener('error', function (e) {
+    try {
+      const msg = `Error: ${e.message} at ${e.filename}:${e.lineno}:${e.colno}`;
+      console.error(msg);
+      showError(msg);
+    } catch (ex) {}
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    try {
+      const reason = (e.reason && e.reason.stack) ? e.reason.stack : String(e.reason);
+      const msg = `UnhandledRejection: ${reason}`;
+      console.error(msg);
+      showError(msg);
+    } catch (ex) {}
+  });
+
+  // játékállapot
+  const state = {
+    w: canvas.width,
+    h: canvas.height,
+    player: { x: 50, y: 50, size: 20, speed: 200, baseSpeed: 200 }, // px / sec
+    keys: {},
+    diamonds: [],
+    enemies: [],
+    walls: [],
+    fruits: [],
+    score: 0,
+    level: 1,
+    targetScore: 10,
+    lastTime: 0,
+    gameOver: false,
+    particles: [],
+    touchX: null,
+    touchY: null,
+    health: 3,
+    maxHealth: 3,
+    invincible: 0, // invincibility timer after hit
+    speedBoost: 0, // speed boost timer
+    speedBoostCooldown: 0, // cooldown between boosts
+    speedUpActive: 0, // speed up from fruit
+    floatingTexts: []
+  };
+
+  // billentyűkezelés
+  window.addEventListener('keydown', e => {
+    state.keys[e.key] = true;
+    // space for speed boost
+    if (e.code === 'Space' && !state.gameOver && state.score < state.targetScore && state.speedBoostCooldown <= 0) {
+      state.speedBoost = 0.6; // 0.6 sec boost
+      state.speedBoostCooldown = 1.5; // 1.5 sec cooldown
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('keyup', e => state.keys[e.key] = false);
+
+  // érintéskezelés (mobilra)
+  canvas.addEventListener('touchstart', e => {
+    state.touchX = e.touches[0].clientX;
+    state.touchY = e.touches[0].clientY;
+  });
+  canvas.addEventListener('touchmove', e => {
+    if (state.touchX !== null) {
+      const dx = e.touches[0].clientX - state.touchX;
+      const dy = e.touches[0].clientY - state.touchY;
+      const threshold = 30;
+      state.keys = {}; // reset
+      if (Math.abs(dx) > Math.abs(dy)) {
+        if (dx > threshold) state.keys.ArrowRight = true;
+        if (dx < -threshold) state.keys.ArrowLeft = true;
+      } else {
+        if (dy > threshold) state.keys.ArrowDown = true;
+        if (dy < -threshold) state.keys.ArrowUp = true;
+      }
+    }
+  });
+  canvas.addEventListener('touchend', () => {
+    state.touchX = null;
+    state.touchY = null;
+    state.keys = {};
+  });
+
+  // hang lejátszás (web audio API)
+  function playSound(freq, duration) {
+    try {
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.frequency.value = freq;
+      osc.type = 'sine';
+      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+      osc.start(audioCtx.currentTime);
+      osc.stop(audioCtx.currentTime + duration);
+    } catch (e) {}
+  }
+
+  // részecskék (összegyűjtés animációjához)
+  function createParticles(x, y, count = 8) {
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count;
+      const speed = 150 + Math.random() * 100;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 0.6,
+        maxLife: 0.6
+      });
+    }
+  }
+
+  // létrehoz néhány gyémántot
+  function spawnDiamond() {
+    const size = 10 + Math.floor(Math.random()*8);
+    const pad = 20;
+    // try to find a position that doesn't intersect walls or player
+    let tries = 0;
+    let x, y;
+    while (tries < 60) {
+      x = pad + Math.random()*(state.w - pad*2);
+      y = pad + Math.random()*(state.h - pad*2);
+      const candidate = { x, y, size };
+      // avoid player
+      const pdx = Math.abs(candidate.x - state.player.x);
+      const pdy = Math.abs(candidate.y - state.player.y);
+      if (pdx < 80 && pdy < 80) { tries++; continue; }
+      // avoid walls
+      let ok = true;
+      for (const w of state.walls) {
+        if (candidate.x + candidate.size/2 > w.x && candidate.x - candidate.size/2 < w.x + w.width &&
+            candidate.y + candidate.size/2 > w.y && candidate.y - candidate.size/2 < w.y + w.height) { ok = false; break; }
+      }
+      if (!ok) { tries++; continue; }
+      // avoid other diamonds
+      for (const d of state.diamonds) {
+        const dx = d.x - candidate.x, dy = d.y - candidate.y;
+        if (Math.hypot(dx,dy) < (d.size + candidate.size)) { ok = false; break; }
+      }
+      if (!ok) { tries++; continue; }
+      break;
+    }
+    state.diamonds.push({ x, y, size });
+  }
+  for (let i=0;i<6;i++) spawnDiamond();
+
+  // falak generálása
+  function generateWalls() {
+    state.walls = [];
+    const wallCount = 2 + Math.floor(state.level / 2);
+    for (let i = 0; i < wallCount; i++) {
+      const width = 80 + Math.random() * 100;
+      const height = 60 + Math.random() * 80;
+      const x = 60 + Math.random() * (state.w - width - 120);
+      const y = 60 + Math.random() * (state.h - height - 120);
+      state.walls.push({ x, y, width, height });
+    }
+  }
+  generateWalls();
+
+  // gyümölcs spawn (extra élet vagy sebesség)
+  function spawnFruit() {
+    const fruitType = Math.random() > 0.5 ? 'health' : 'speed';
+    const pad = 20;
+    // try to spawn fruit outside walls and away from other objects
+    let tries = 0;
+    let x, y;
+    while (tries < 60) {
+      x = pad + Math.random()*(state.w - pad*2);
+      y = pad + Math.random()*(state.h - pad*2);
+      const candidate = { x, y, size: 12 };
+      // avoid player
+      if (Math.hypot(candidate.x - state.player.x, candidate.y - state.player.y) < 80) { tries++; continue; }
+      // avoid walls
+      let ok = true;
+      for (const w of state.walls) {
+        if (candidate.x + candidate.size/2 > w.x && candidate.x - candidate.size/2 < w.x + w.width &&
+            candidate.y + candidate.size/2 > w.y && candidate.y - candidate.size/2 < w.y + w.height) { ok = false; break; }
+      }
+      if (!ok) { tries++; continue; }
+      // avoid other fruits
+      for (const f of state.fruits) {
+        if (Math.hypot(f.x - candidate.x, f.y - candidate.y) < (f.size + candidate.size)) { ok = false; break; }
+      }
+      if (!ok) { tries++; continue; }
+      break;
+    }
+    state.fruits.push({ x, y, size: 12, type: fruitType, rotation: 0 });
+  }
+  for (let i = 0; i < 1 + state.level; i++) {
+    setTimeout(() => spawnFruit(), i * 2000);
+  }
+
+  // ellenség spawn
+  function spawnEnemy() {
+    const speed = 80 + state.level * 15;
+    const pad = 30;
+    const side = Math.floor(Math.random() * 4);
+    let x, y, behavior;
+    const behaviors = ['chase', 'patrol', 'random', 'guard'];
+    behavior = behaviors[Math.floor(Math.random() * behaviors.length)];
+    
+    if (side === 0) { x = pad; y = Math.random() * state.h; } // left
+    else if (side === 1) { x = state.w - pad; y = Math.random() * state.h; } // right
+    else if (side === 2) { x = Math.random() * state.w; y = pad; } // top
+    else { x = Math.random() * state.w; y = state.h - pad; } // bottom
+    
+    state.enemies.push({ 
+      x, y, size: 15, speed, vx: 0, vy: 0, 
+      behavior,
+      patrolDir: Math.random() > 0.5 ? 1 : -1,
+      timer: Math.random() * 3
+    });
+  }
+
+  function updateEnemyAI(enemy) {
+    const p = state.player;
+    const dx = p.x - enemy.x;
+    const dy = p.y - enemy.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    
+    // Check for nearby walls and enemies to avoid
+    let avoidX = 0, avoidY = 0;
+    state.walls.forEach(wall => {
+      const wallCx = wall.x + wall.width/2;
+      const wallCy = wall.y + wall.height/2;
+      const wdx = enemy.x - wallCx;
+      const wdy = enemy.y - wallCy;
+      const wdist = Math.sqrt(wdx*wdx + wdy*wdy);
+      if (wdist < 100) {
+        const factor = 1 / (wdist + 1);
+        avoidX += (wdx / (wdist + 1)) * 40;
+        avoidY += (wdy / (wdist + 1)) * 40;
+      }
+    });
+    
+    // Avoid other enemies (weak avoidance)
+    state.enemies.forEach(other => {
+      if (other !== enemy) {
+        const edx = enemy.x - other.x;
+        const edy = enemy.y - other.y;
+        const edist = Math.sqrt(edx*edx + edy*edy);
+        if (edist < 50 && edist > 0) {
+          avoidX += (edx / edist) * 15;
+          avoidY += (edy / edist) * 15;
+        }
+      }
+    });
+    
+    if (enemy.behavior === 'chase') {
+      // AGRESSZÍV KÖVETÉS
+      if (dist > 0) {
+        enemy.vx = (dx / dist) * enemy.speed * 0.8 + avoidX * 0.15;
+        enemy.vy = (dy / dist) * enemy.speed * 0.8 + avoidY * 0.15;
+      }
+    } else if (enemy.behavior === 'patrol') {
+      // Követés de lassabban
+      if (dist < 300) {
+        enemy.vx = (dx / dist) * enemy.speed * 0.5 + avoidX * 0.2;
+        enemy.vy = (dy / dist) * enemy.speed * 0.5 + avoidY * 0.2;
+      } else {
+        if (Math.abs(enemy.vx) > Math.abs(enemy.vy)) {
+          enemy.vx = enemy.patrolDir * enemy.speed * 0.4;
+          enemy.vy = 0;
+        } else {
+          enemy.vx = 0;
+          enemy.vy = enemy.patrolDir * enemy.speed * 0.4;
+        }
+        if (enemy.x < 20 || enemy.x > state.w - 20) enemy.patrolDir *= -1;
+        if (enemy.y < 20 || enemy.y > state.h - 20) enemy.patrolDir *= -1;
+      }
+    } else if (enemy.behavior === 'random') {
+      // Főleg követés, de néha véletlenül mozog
+      if (dist < 250) {
+        enemy.vx = (dx / dist) * enemy.speed * 0.6 + avoidX * 0.2;
+        enemy.vy = (dy / dist) * enemy.speed * 0.6 + avoidY * 0.2;
+      } else {
+        enemy.timer -= 1/60;
+        if (enemy.timer <= 0) {
+          const angle = Math.random() * Math.PI * 2;
+          enemy.vx = Math.cos(angle) * enemy.speed * 0.3;
+          enemy.vy = Math.sin(angle) * enemy.speed * 0.3;
+          enemy.timer = 2 + Math.random() * 3;
+        }
+      }
+    } else if (enemy.behavior === 'guard') {
+      // Követés ha közeli vagy körözés
+      if (dist < 200) {
+        enemy.vx = (dx / dist) * enemy.speed * 0.6 + avoidX * 0.2;
+        enemy.vy = (dy / dist) * enemy.speed * 0.6 + avoidY * 0.2;
+      } else {
+        enemy.timer += 1/60;
+        const angle = enemy.timer * 0.3;
+        enemy.vx = Math.cos(angle) * (enemy.speed * 0.2);
+        enemy.vy = Math.sin(angle) * (enemy.speed * 0.2);
+      }
+    }
+  }
+
+  // ütközésellenőrzés (négyzet alapú)
+  function coll(a,b) {
+    return Math.abs(a.x - b.x) < (a.size/1.2 + b.size/1.2) &&
+           Math.abs(a.y - b.y) < (a.size/1.2 + b.size/1.2);
+  }
+
+  function update(dt) {
+    const p = state.player;
+    let vx = 0, vy = 0;
+    if (state.keys.ArrowLeft || state.keys['a']) vx -= 1;
+    if (state.keys.ArrowRight || state.keys['d']) vx += 1;
+    if (state.keys.ArrowUp || state.keys['w']) vy -= 1;
+    if (state.keys.ArrowDown || state.keys['s']) vy += 1;
+
+    // normálás (ne legyen gyorsabb átlóban)
+    if (vx !== 0 && vy !== 0) {
+      vx *= Math.SQRT1_2; vy *= Math.SQRT1_2;
+    }
+
+    // speed boost
+    state.speedBoost = Math.max(0, state.speedBoost - dt);
+    state.speedBoostCooldown = Math.max(0, state.speedBoostCooldown - dt);
+    const speedMultiplier = state.speedBoost > 0 ? 1.8 : 1;
+    const fruitSpeedMultiplier = state.speedUpActive > 0 ? 1.4 : 1;
+    p.speed = p.baseSpeed * speedMultiplier * fruitSpeedMultiplier;
+
+    p.x += vx * p.speed * dt;
+    p.y += vy * p.speed * dt;
+
+    // határok
+    p.x = Math.max(p.size/2, Math.min(state.w - p.size/2, p.x));
+    p.y = Math.max(p.size/2, Math.min(state.h - p.size/2, p.y));
+
+    // wall collision for player
+    state.walls.forEach(wall => {
+      if (p.x + p.size/2 > wall.x && p.x - p.size/2 < wall.x + wall.width &&
+          p.y + p.size/2 > wall.y && p.y - p.size/2 < wall.y + wall.height) {
+        const dx = p.x - (wall.x + wall.width/2);
+        const dy = p.y - (wall.y + wall.height/2);
+        if (Math.abs(dx) > Math.abs(dy)) {
+          p.x = dx > 0 ? wall.x + wall.width + p.size/2 : wall.x - p.size/2;
+        } else {
+          p.y = dy > 0 ? wall.y + wall.height + p.size/2 : wall.y - p.size/2;
+        }
+      }
+    });
+
+    // speed bonus from fruit active
+    state.speedUpActive = Math.max(0, state.speedUpActive - dt);
+
+    // gyémántok gyűjtése
+    for (let i = state.diamonds.length-1; i>=0; i--) {
+      if (coll(p, state.diamonds[i])) {
+        const d = state.diamonds[i];
+        createParticles(d.x, d.y);
+        playSound(800 + state.score * 50, 0.1);
+        state.diamonds.splice(i,1);
+        state.score++;
+        scoreEl.textContent = state.score;
+        // új gyémánt generálása a pályán
+        setTimeout(spawnDiamond, 300 + Math.random()*800);
+      }
+    }
+
+    // gyümölcs gyűjtése
+    for (let i = state.fruits.length-1; i>=0; i--) {
+      if (coll(p, state.fruits[i])) {
+        const fruit = state.fruits[i];
+        createParticles(fruit.x, fruit.y, 15);
+        playSound(fruit.type === 'health' ? 500 : 1200, 0.15);
+        
+        if (fruit.type === 'health') {
+          if (state.health < state.maxHealth) {
+            state.health++;
+            document.getElementById('health').textContent = state.health;
+          } else if (state.maxHealth < 5) {
+            // if already full, increase max health up to a cap
+            state.maxHealth++;
+            state.health = state.maxHealth;
+            document.getElementById('health').textContent = state.health;
+          }
+          // floating text
+          state.floatingTexts.push({ x: fruit.x, y: fruit.y, text: '+1❤', color: '#ff4444', life: 1.0, maxLife: 1.0 });
+          playSound(700, 0.12);
+        } else if (fruit.type === 'speed') {
+          state.speedUpActive = 8; // 8 seconds speed boost
+          state.floatingTexts.push({ x: fruit.x, y: fruit.y, text: '+Sebesség', color: '#ffdd44', life: 1.0, maxLife: 1.0 });
+          playSound(1000, 0.1);
+        }
+        
+        state.fruits.splice(i, 1);
+      }
+    }
+
+    // ellenség AI és mozgás
+    state.enemies.forEach(enemy => {
+      updateEnemyAI(enemy);
+      enemy.x += enemy.vx * dt;
+      enemy.y += enemy.vy * dt;
+      // határok
+      enemy.x = Math.max(enemy.size, Math.min(state.w - enemy.size, enemy.x));
+      enemy.y = Math.max(enemy.size, Math.min(state.h - enemy.size, enemy.y));
+      
+      // wall collision for enemies
+      state.walls.forEach(wall => {
+        if (enemy.x + enemy.size > wall.x && enemy.x - enemy.size < wall.x + wall.width &&
+            enemy.y + enemy.size > wall.y && enemy.y - enemy.size < wall.y + wall.height) {
+          const dx = enemy.x - (wall.x + wall.width/2);
+          const dy = enemy.y - (wall.y + wall.height/2);
+          if (Math.abs(dx) > Math.abs(dy)) {
+            enemy.x = dx > 0 ? wall.x + wall.width + enemy.size : wall.x - enemy.size;
+          } else {
+            enemy.y = dy > 0 ? wall.y + wall.height + enemy.size : wall.y - enemy.size;
+          }
+          enemy.vx *= -0.5;
+          enemy.vy *= -0.5;
+        }
+      });
+    });
+
+    // collision with enemies as obstacles (push player away)
+    state.enemies.forEach(enemy => {
+      const dx = p.x - enemy.x;
+      const dy = p.y - enemy.y;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      const minDist = (p.size + enemy.size) / 2;
+      if (dist < minDist && dist > 0) {
+        // push player away
+        const pushX = (dx / dist) * (minDist - dist + 2);
+        const pushY = (dy / dist) * (minDist - dist + 2);
+        p.x += pushX;
+        p.y += pushY;
+        // keep in bounds
+        p.x = Math.max(p.size/2, Math.min(state.w - p.size/2, p.x));
+        p.y = Math.max(p.size/2, Math.min(state.h - p.size/2, p.y));
+      }
+    });
+
+    // ellenség ütközés
+    if (state.invincible <= 0) {
+      for (let i = state.enemies.length-1; i>=0; i--) {
+        if (coll(p, state.enemies[i])) {
+          state.health--;
+          document.getElementById('health').textContent = state.health;
+          state.invincible = 1.5; // 1.5 sec invincibility
+          createParticles(p.x, p.y, 12);
+          playSound(300, 0.2);
+          if (state.health <= 0) {
+            state.gameOver = true;
+          }
+        }
+      }
+    } else {
+      state.invincible -= dt;
+    }
+
+    // ellenségek eltávolítása ha kilépnek a játéktérből
+    state.enemies = state.enemies.filter(e => 
+      e.x > -50 && e.x < state.w + 50 && 
+      e.y > -50 && e.y < state.h + 50
+    );
+
+    // részecskék frissítése
+    for (let i = state.particles.length-1; i>=0; i--) {
+      const p = state.particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) state.particles.splice(i, 1);
+    }
+    // floating texts frissítése
+    for (let i = state.floatingTexts.length-1; i >= 0; i--) {
+      const ft = state.floatingTexts[i];
+      ft.y -= 30 * dt;
+      ft.life -= dt;
+      if (ft.life <= 0) state.floatingTexts.splice(i, 1);
+    }
+  }
+
+  function draw() {
+    // háttér
+    ctx.clearRect(0,0,state.w,state.h);
+    // grid / "mátrix" csíkozás a hangulathoz
+    for (let x=0; x<state.w; x+=40) {
+      ctx.fillStyle = 'rgba(0,30,0,0.05)';
+      ctx.fillRect(x, 0, 20, state.h);
+    }
+
+    // boost bar UI update
+    const boostPercent = (state.speedBoostCooldown / 1.5) * 100;
+    document.getElementById('boost-fill').style.width = boostPercent + '%';
+    if (state.speedBoostCooldown > 0) {
+      document.getElementById('boost-bar').style.borderColor = '#f0f';
+    } else {
+      document.getElementById('boost-bar').style.borderColor = '#0f0';
+    }
+
+    // falak rajzolása
+    ctx.fillStyle = '#444444';
+    ctx.shadowColor = '#666';
+    ctx.shadowBlur = 8;
+    state.walls.forEach(wall => {
+      ctx.fillRect(wall.x, wall.y, wall.width, wall.height);
+    });
+    ctx.shadowBlur = 0;
+
+    // gyümölcsök rajzolása
+    state.fruits.forEach(fruit => {
+      fruit.rotation += 0.1;
+      ctx.save();
+      ctx.translate(fruit.x, fruit.y);
+      ctx.rotate(fruit.rotation);
+      if (fruit.type === 'health') {
+        ctx.fillStyle = '#ff4444'; // red apple
+        ctx.beginPath();
+        ctx.arc(0, 0, fruit.size, 0, Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle = '#22aa22'; // green leaf
+        ctx.fillRect(-3, -fruit.size-2, 6, 4);
+      } else {
+        ctx.fillStyle = '#ffdd44'; // yellow banana/speed boost
+        ctx.beginPath();
+        ctx.arc(0, 0, fruit.size, 0, Math.PI*2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffaa00';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+
+    // játékos
+    ctx.save();
+    ctx.translate(state.player.x, state.player.y);
+    // boost trail effect
+    if (state.speedBoost > 0) {
+      const trailAlpha = (state.speedBoost / 0.6) * 0.4;
+      ctx.fillStyle = `rgba(255,200,0,${trailAlpha})`;
+      ctx.fillRect(-state.player.size, -state.player.size/2, state.player.size*2, state.player.size);
+    }
+    // villogás ha invincibilis
+    if (state.invincible > 0 && Math.floor(state.invincible * 10) % 2 === 0) {
+      ctx.fillStyle = '#0ff';
+    } else {
+      ctx.fillStyle = '#8ff';
+    }
+    ctx.shadowColor = state.speedBoost > 0 ? '#ffff00' : '#8ff';
+    ctx.shadowBlur = state.speedBoost > 0 ? 20 : 14;
+    ctx.fillRect(-state.player.size/2, -state.player.size/2, state.player.size, state.player.size);
+    ctx.restore();
+
+    // gyémántok (csillogó)
+    state.diamonds.forEach(d => {
+      const grad = ctx.createRadialGradient(d.x, d.y, 1, d.x, d.y, d.size*2);
+      grad.addColorStop(0, 'rgba(255,255,200,1)');
+      grad.addColorStop(0.4, 'rgba(180,255,255,0.9)');
+      grad.addColorStop(1, 'rgba(0,80,0,0.0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y - d.size);
+      for (let i=1;i<5;i++){
+        const a = (Math.PI*2/5)*i - Math.PI/2;
+        const r = (i%2===0) ? d.size*0.45 : d.size;
+        ctx.lineTo(d.x + Math.cos(a)*r, d.y + Math.sin(a)*r);
+      }
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // részecskék rajzolása
+    state.particles.forEach(p => {
+      const alpha = p.life / p.maxLife;
+      ctx.fillStyle = `rgba(255,255,100,${alpha * 0.8})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4, 0, Math.PI*2);
+      ctx.fill();
+    });
+
+    // floating texts rajzolása
+    state.floatingTexts.forEach(ft => {
+      const a = Math.max(0, ft.life / ft.maxLife);
+      ctx.globalAlpha = a;
+      ctx.font = '18px Segoe UI';
+      ctx.fillStyle = ft.color;
+      ctx.textAlign = 'center';
+      ctx.fillText(ft.text, ft.x, ft.y);
+      ctx.globalAlpha = 1;
+    });
+
+    // ellenségek rajzolása
+    state.enemies.forEach(enemy => {
+      ctx.save();
+      ctx.translate(enemy.x, enemy.y);
+      
+      // different colors for different behaviors
+      if (enemy.behavior === 'chase') {
+        ctx.fillStyle = '#ff4444'; // red
+        ctx.shadowColor = '#ff4444';
+      } else if (enemy.behavior === 'patrol') {
+        ctx.fillStyle = '#ffaa44'; // orange
+        ctx.shadowColor = '#ffaa44';
+      } else if (enemy.behavior === 'random') {
+        ctx.fillStyle = '#aa44ff'; // purple
+        ctx.shadowColor = '#aa44ff';
+      } else if (enemy.behavior === 'guard') {
+        ctx.fillStyle = '#44aaff'; // blue
+        ctx.shadowColor = '#44aaff';
+      }
+      
+      ctx.shadowBlur = 12;
+      // ellenség alakja: félkör
+      ctx.beginPath();
+      ctx.arc(0, 0, enemy.size, 0, Math.PI);
+      ctx.lineTo(enemy.size, 0);
+      ctx.fill();
+      // szemek
+      ctx.fillStyle = '#ffff00';
+      ctx.beginPath();
+      ctx.arc(-6, -4, 3, 0, Math.PI*2);
+      ctx.arc(6, -4, 3, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // céljelzés / üzenet
+    if (state.gameOver) {
+      ctx.fillStyle = 'rgba(255,0,0,0.12)';
+      ctx.fillRect(0, state.h/2-70, state.w, 140);
+      ctx.fillStyle = '#f44';
+      ctx.font = 'bold 42px Segoe UI';
+      ctx.textAlign = 'center';
+      ctx.shadowColor = '#f44';
+      ctx.shadowBlur = 20;
+      ctx.fillText('Játék Vége!', state.w/2, state.h/2-10);
+      ctx.font = '18px Segoe UI';
+      ctx.shadowBlur = 10;
+      ctx.fillText('Pontok: ' + state.score + ' | Szint: ' + state.level, state.w/2, state.h/2+30);
+      ctx.fillText('Kattints vagy nyomj SPACE-t az újrakezdéshez', state.w/2, state.h/2+60);
+      ctx.shadowBlur = 0;
+    } else if (state.score >= state.targetScore) {
+      ctx.fillStyle = 'rgba(0,255,0,0.12)';
+      ctx.fillRect(0, state.h/2-70, state.w, 140);
+      ctx.fillStyle = '#0f0';
+      ctx.font = 'bold 42px Segoe UI';
+      ctx.textAlign = 'center';
+      ctx.shadowColor = '#0f0';
+      ctx.shadowBlur = 20;
+      ctx.fillText('Szint ' + state.level + ' meghódított!', state.w/2, state.h/2-10);
+      ctx.font = '18px Segoe UI';
+      ctx.shadowBlur = 10;
+      ctx.fillText('Kattints vagy nyomj SPACE-t a következő szinthez', state.w/2, state.h/2+30);
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  function loop(ts) {
+    if (!state.lastTime) state.lastTime = ts;
+    const dt = Math.min(0.05, (ts - state.lastTime) / 1000); // max 50ms lépés
+    state.lastTime = ts;
+
+    if (!state.gameOver && state.score < state.targetScore) {
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    } else {
+      draw(); // végső képernyő
+    }
+  }
+
+  function resetGame() {
+    state.score = 0;
+    state.lastTime = 0;
+    state.diamonds = [];
+    state.particles = [];
+    state.enemies = [];
+    state.fruits = [];
+    state.gameOver = false;
+    state.invincible = 0;
+    state.speedBoost = 0;
+    state.speedBoostCooldown = 0;
+    state.speedUpActive = 0;
+    scoreEl.textContent = '0';
+    document.getElementById('level').textContent = state.level;
+    generateWalls();
+    for (let i=0;i<6;i++) spawnDiamond();
+    for (let i = 0; i < state.level; i++) {
+      setTimeout(() => spawnEnemy(), i * 500);
+    }
+    for (let i = 0; i < 1 + state.level; i++) {
+      setTimeout(() => spawnFruit(), i * 2000);
+    }
+    centerPlayer();
+    requestAnimationFrame(loop);
+  }
+
+  function nextLevel() {
+    state.level++;
+    state.health = state.maxHealth;
+    state.score = 0;
+    state.lastTime = 0;
+    state.diamonds = [];
+    state.particles = [];
+    state.enemies = [];
+    state.fruits = [];
+    state.gameOver = false;
+    state.invincible = 0;
+    state.speedBoost = 0;
+    state.speedBoostCooldown = 0;
+    state.speedUpActive = 0;
+    scoreEl.textContent = '0';
+    document.getElementById('level').textContent = state.level;
+    document.getElementById('health').textContent = state.health;
+    generateWalls();
+    for (let i=0;i<6;i++) spawnDiamond();
+    for (let i = 0; i < Math.min(state.level, 5); i++) {
+      setTimeout(() => spawnEnemy(), i * 500);
+    }
+    for (let i = 0; i < 1 + state.level; i++) {
+      setTimeout(() => spawnFruit(), i * 2000);
+    }
+    centerPlayer();
+    requestAnimationFrame(loop);
+  }
+
+  // restart trigger
+  window.addEventListener('keydown', e => {
+    if ((e.code === 'Space' || e.key === ' ') && (state.gameOver || state.score >= state.targetScore)) {
+      e.preventDefault();
+      // Save score when finishing a level or on game over
+      const name = state.playerName || localStorage.getItem('lastPlayer') || 'Anon';
+      if (state.score > 0) saveScore(name, state.score, state.level);
+      if (state.gameOver) {
+        state.level = 1;
+        state.health = state.maxHealth;
+        resetGame();
+      } else {
+        nextLevel();
+      }
+    }
+  });
+  canvas.addEventListener('click', () => {
+    if (state.gameOver || state.score >= state.targetScore) {
+      const name = state.playerName || localStorage.getItem('lastPlayer') || 'Anon';
+      if (state.score > 0) saveScore(name, state.score, state.level);
+      if (state.gameOver) {
+        state.level = 1;
+        state.health = state.maxHealth;
+        resetGame();
+      } else {
+        nextLevel();
+      }
+    }
+  });
+
+  // ------- Menu & Scoreboard functions -------
+  function loadScores() {
+    try { return JSON.parse(localStorage.getItem('highscores') || '[]'); } catch(e){return []}
+  }
+
+  function saveScore(name, score, level) {
+    const list = loadScores();
+    list.push({ name, score, level, when: new Date().toISOString() });
+    // sort desc by score
+    list.sort((a,b) => b.score - a.score || new Date(b.when) - new Date(a.when));
+    // keep top 20
+    const top = list.slice(0,20);
+    localStorage.setItem('highscores', JSON.stringify(top));
+    localStorage.setItem('lastPlayer', name);
+    renderScoreboard();
+  }
+
+  function renderScoreboard() {
+    const body = document.getElementById('scoreboardBody');
+    if (!body) return;
+    const list = loadScores();
+    body.innerHTML = '';
+    if (list.length === 0) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td class="name muted">Nincs még pont</td><td class="muted">-</td><td class="muted">-</td><td class="muted">-</td>';
+      body.appendChild(tr);
+      return;
+    }
+    list.forEach(item => {
+      const tr = document.createElement('tr');
+      const date = new Date(item.when);
+      tr.innerHTML = `<td class="name">${escapeHtml(item.name)}</td><td>${item.score}</td><td>${item.level}</td><td class="muted">${date.toLocaleDateString()}</td>`;
+      body.appendChild(tr);
+    });
+  }
+
+  function showMenu() { document.getElementById('menu').style.display = 'flex'; }
+  function hideMenu() { document.getElementById('menu').style.display = 'none'; }
+
+  function escapeHtml(s){ return String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"})[c]); }
+
+  // Hook up menu buttons
+  document.getElementById('startBtn').addEventListener('click', () => {
+    const name = document.getElementById('playerName').value.trim() || 'Anon';
+    state.playerName = name;
+    localStorage.setItem('lastPlayer', name);
+    hideMenu();
+    resetGame();
+  });
+  document.getElementById('showScoresBtn').addEventListener('click', () => { renderScoreboard(); showMenu(); });
+  // render on load
+  renderScoreboard();
+
+  // indítás, középre helyezés
+  function centerPlayer() {
+    state.player.x = state.w / 2;
+    state.player.y = state.h / 2;
+  }
+  centerPlayer();
+  requestAnimationFrame(loop);
+
+  // canvas méretigazítás ablakváltozásra
+  function resize() {
+    // fix arány: átméretezés helyett csak középre, a canvas mérete marad 800x500
+    // ha akarod, itt állíthatjuk rugalmasra is
+  }
+  window.addEventListener('resize', resize);
+})();
+</script>
+</body>
+</html>

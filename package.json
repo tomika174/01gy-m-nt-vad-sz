@@ -1,0 +1,9 @@
+"scripts": {
+  "start": "electron ."
+}
+"build": {
+  "appId": "my.html.game",
+  "win": {
+    "target": "portable"
+  }
+}
